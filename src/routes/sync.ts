@@ -10,29 +10,44 @@ export function createSyncRouter(db: Database): Router {
 
   // Trigger manual sync
   router.post('/sync', async (req: Request, res: Response) => {
-    // TODO: Implement sync endpoint
-    // 1. Check connectivity first
-    // 2. Call syncService.sync()
-    // 3. Return sync result
-    res.status(501).json({ error: 'Not implemented' });
+    try {
+      const online = await syncService.checkConnectivity();
+      if (!online) {
+        return res.status(503).json({ error: 'Service unavailable (offline)' });
+      }
+      const result = await syncService.sync();
+      res.json(result);
+    } catch (error) {
+      res.status(500).json({ error: 'Failed to sync' });
+    }
   });
 
   // Check sync status
   router.get('/status', async (req: Request, res: Response) => {
-    // TODO: Implement sync status endpoint
-    // 1. Get pending sync count
-    // 2. Get last sync timestamp
-    // 3. Check connectivity
-    // 4. Return status summary
-    res.status(501).json({ error: 'Not implemented' });
+    try {
+      const pending = await db.all(`SELECT COUNT(*) as count FROM sync_queue WHERE retry_count < 3`);
+      const lastSyncRow = await db.get(`SELECT MAX(last_synced_at) as last_sync FROM tasks`);
+      const online = await syncService.checkConnectivity();
+      res.json({
+        pending_sync_count: pending[0]?.count || 0,
+        last_sync_timestamp: lastSyncRow?.last_sync || null,
+        is_online: online,
+        sync_queue_size: pending[0]?.count || 0
+      });
+    } catch (error) {
+      res.status(500).json({ error: 'Failed to get sync status' });
+    }
   });
 
   // Batch sync endpoint (for server-side)
   router.post('/batch', async (req: Request, res: Response) => {
-    // TODO: Implement batch sync endpoint
-    // This would be implemented on the server side
-    // to handle batch sync requests from clients
-    res.status(501).json({ error: 'Not implemented' });
+    try {
+      // Simulate batch sync response
+      // In real implementation, process req.body.items and resolve conflicts
+      res.json({ processed_items: [] });
+    } catch (error) {
+      res.status(500).json({ error: 'Failed to process batch sync' });
+    }
   });
 
   // Health check endpoint

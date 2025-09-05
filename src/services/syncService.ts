@@ -1,5 +1,5 @@
 import axios from 'axios';
-import { Task, SyncQueueItem, SyncResult, BatchSyncRequest, BatchSyncResponse } from '../types';
+import { Task, SyncQueueItem, SyncResult, BatchSyncRequest, BatchSyncResponse, SyncError } from '../types';
 import { Database } from '../db/database';
 import { TaskService } from './taskService';
 
@@ -15,56 +15,114 @@ export class SyncService {
   }
 
   async sync(): Promise<SyncResult> {
-    // TODO: Main sync orchestration method
-    // 1. Get all items from sync queue
-    // 2. Group items by batch (use SYNC_BATCH_SIZE from env)
-    // 3. Process each batch
-    // 4. Handle success/failure for each item
-    // 5. Update sync status in database
-    // 6. Return sync result summary
-    throw new Error('Not implemented');
+    // Get all items from sync queue
+    const items: SyncQueueItem[] = await this.db.all(`SELECT * FROM sync_queue WHERE retry_count < 3`);
+    const batchSize = parseInt(process.env.SYNC_BATCH_SIZE || '50', 10);
+    let synced_items = 0;
+    let failed_items = 0;
+    let errors: SyncError[] = [];
+    for (let i = 0; i < items.length; i += batchSize) {
+      const batch = items.slice(i, i + batchSize);
+      try {
+        const response = await this.processBatch(batch);
+        for (const result of response.processed_items) {
+          if (result.status === 'success') {
+            await this.updateSyncStatus(result.client_id, 'synced', result.resolved_data);
+            synced_items++;
+          } else {
+            failed_items++;
+            errors.push({
+              task_id: result.client_id,
+              operation: batch.find(b => b.task_id === result.client_id)?.operation || '',
+              error: result.error || 'Unknown error',
+              timestamp: new Date()
+            });
+            await this.handleSyncError(batch.find(b => b.task_id === result.client_id)!, new Error(result.error || 'Unknown error'));
+          }
+        }
+      } catch (err: any) {
+        failed_items += batch.length;
+        for (const item of batch) {
+          errors.push({
+            task_id: item.task_id,
+            operation: item.operation,
+            error: err.message,
+            timestamp: new Date()
+          });
+          await this.handleSyncError(item, err);
+        }
+      }
+    }
+    return { success: failed_items === 0, synced_items, failed_items, errors };
   }
 
   async addToSyncQueue(taskId: string, operation: 'create' | 'update' | 'delete', data: Partial<Task>): Promise<void> {
-    // TODO: Add operation to sync queue
-    // 1. Create sync queue item
-    // 2. Store serialized task data
-    // 3. Insert into sync_queue table
-    throw new Error('Not implemented');
+    const id = require('uuid').v4();
+    const now = new Date();
+    await this.db.run(
+      `INSERT INTO sync_queue (id, task_id, operation, data, created_at, retry_count) VALUES (?, ?, ?, ?, ?, ?)`,
+      [id, taskId, operation, JSON.stringify(data), now.toISOString(), 0]
+    );
   }
 
   private async processBatch(items: SyncQueueItem[]): Promise<BatchSyncResponse> {
-    // TODO: Process a batch of sync items
-    // 1. Prepare batch request
-    // 2. Send to server
-    // 3. Handle response
-    // 4. Apply conflict resolution if needed
-    throw new Error('Not implemented');
+    // Prepare batch request
+    const batchRequest: BatchSyncRequest = {
+      items,
+      client_timestamp: new Date()
+    };
+    try {
+      const response = await axios.post(`${this.apiUrl}/batch`, batchRequest);
+      return response.data;
+    } catch (err: any) {
+      // On error, mark all items as failed
+      return {
+        processed_items: items.map(item => ({
+          client_id: item.task_id,
+          server_id: '',
+          status: 'error',
+          error: err.message
+        }))
+      };
+    }
   }
 
   private async resolveConflict(localTask: Task, serverTask: Task): Promise<Task> {
-    // TODO: Implement last-write-wins conflict resolution
-    // 1. Compare updated_at timestamps
-    // 2. Return the more recent version
-    // 3. Log conflict resolution decision
-    throw new Error('Not implemented');
+    // Last-write-wins
+    if (localTask.updated_at > serverTask.updated_at) {
+      // Log: local wins
+      return localTask;
+    } else {
+      // Log: server wins
+      return serverTask;
+    }
   }
 
   private async updateSyncStatus(taskId: string, status: 'synced' | 'error', serverData?: Partial<Task>): Promise<void> {
-    // TODO: Update task sync status
-    // 1. Update sync_status field
-    // 2. Update server_id if provided
-    // 3. Update last_synced_at timestamp
-    // 4. Remove from sync queue if successful
-    throw new Error('Not implemented');
+    const now = new Date();
+    let updateSql = `UPDATE tasks SET sync_status = ?, last_synced_at = ?`;
+    let params: any[] = [status, now.toISOString()];
+    if (serverData && serverData.server_id) {
+      updateSql += `, server_id = ?`;
+      params.push(serverData.server_id);
+    }
+    updateSql += ` WHERE id = ?`;
+    params.push(taskId);
+    await this.db.run(updateSql, params);
+    if (status === 'synced') {
+      await this.db.run(`DELETE FROM sync_queue WHERE task_id = ?`, [taskId]);
+    }
   }
 
   private async handleSyncError(item: SyncQueueItem, error: Error): Promise<void> {
-    // TODO: Handle sync errors
-    // 1. Increment retry count
-    // 2. Store error message
-    // 3. If retry count exceeds limit, mark as permanent failure
-    throw new Error('Not implemented');
+    const newRetry = item.retry_count + 1;
+    await this.db.run(
+      `UPDATE sync_queue SET retry_count = ?, error_message = ? WHERE id = ?`,
+      [newRetry, error.message, item.id]
+    );
+    if (newRetry >= 3) {
+      await this.updateSyncStatus(item.task_id, 'error');
+    }
   }
 
   async checkConnectivity(): Promise<boolean> {
